@@ -40,12 +40,17 @@ try {
     optionValues: [...document.querySelectorAll('#outputFormat option')].map(option => option.value),
     hasJxlCodec: !!globalThis.__JXL_STANDALONE__,
     hasHeifModule: !!globalThis.libheif,
+    hasVideoEngine: typeof globalThis.Mediabunny?.Conversion?.init === 'function',
+    hasVideoPanel: !!document.getElementById('videoModePanel'),
+    hasVideoTab: !!document.querySelector('button[data-mode="video"]'),
     status: document.getElementById('status')?.textContent || '',
     engineTitle: document.getElementById('engineTitle')?.textContent || '',
     engineSub: document.getElementById('engineSub')?.textContent || ''
   }));
   console.log('INITIAL:', JSON.stringify(initial));
 
+  if (!initial.hasVideoEngine) throw new Error('Standalone Mediabunny export missing: '+JSON.stringify(initial));
+  if (!initial.hasVideoPanel || !initial.hasVideoTab) throw new Error('Standalone video UI missing: '+JSON.stringify(initial));
   if (!initial.hasOutputFormat) throw new Error('Application DOM is missing #outputFormat.');
   if (pageErrors.length) throw new Error(`Page errors before app startup: ${pageErrors.join(' | ')}`);
   if (!initial.optionValues.includes('image/jxl')) {
@@ -81,7 +86,8 @@ try {
 
   const fixture = await page.evaluate(async () => {
     const B = globalThis.Mediabunny;
-    if (!B || !document.getElementById('videoModePanel')) throw new Error('Video engine/UI missing');
+    if (!B || typeof B.Conversion?.init !== 'function') throw new Error('Mediabunny conversion API missing');
+    if (!document.getElementById('videoModePanel')) throw new Error('Video mode panel missing');
     if (!await B.canEncodeVideo('vp8', {width:64,height:64,bitrate:300000})) throw new Error('Chromium VP8 encoder unavailable');
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = 64;
