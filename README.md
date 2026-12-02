@@ -99,3 +99,12 @@ https://kana874.github.io/image-converter-pwa/
 - 機械可読メタデータ: [`ai-knowledge/phase4.json`](ai-knowledge/phase4.json)
 
 `.ai/` を正本とし、公開互換ページとの一致は `npm test` で検査します。
+
+## 動画変換（プレビュー）
+
+画像の変換・分割・結合タブに加えて、動画変換タブを追加しました。iPhoneのMOV、GalaxyのMP4（H.264 / HEVC）、WebM / MKV等を読み込み、MP4 / MOV / WebM / MKVまたはWAVへ変換します。コーデック、長辺、FPS、映像ビットレート、切り出し範囲、無音化を指定できます。複数ファイルは順番に処理します。
+
+- Mediabunny 1.52.0（MPL-2.0、[ソース](https://github.com/Vanilagy/mediabunny/tree/v1.52.0)）とWebCodecsを利用。ハードウェア処理は優先指定であり保証しません。
+- PWAは初回オンライン時に動画エンジンを取得・キャッシュします。単一HTML生成時は同バージョンのエンジンを取得して内蔵します。ファイルは外部へ送信しません。
+- 入力・推定出力は各256 MiB、出力は4K相当まで。実際のメモリ消費は端末とコーデックに依存します。HDR、Log、Dolby Vision、HDR10+、スローモーション編集情報、特殊音声等の完全保持は未対応。未対応コーデックはエラーを表示し、音声を黙って捨てません。FFmpeg.wasmによるフォールバックは未実装。
+- この段階ではWebCodecsによる再エンコード、切り出し、音声抽出を対象とし、動画結合・GIF・無劣化リマックス・厳密な容量上限は対象外です。
