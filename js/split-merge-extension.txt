@@ -439,6 +439,7 @@ async function videoConvert(B,entry,s,onProgress){
   await conversion.execute();
   if(!target.buffer||target.buffer.byteLength===0)throw new Error("出力を生成できませんでした。");
   if(target.buffer.byteLength>limit)throw new Error("出力が256 MiBを超えました。");
+  if(videoState.files.reduce((sum,e)=>sum+(e.blob?.size||0),0)+target.buffer.byteLength>limit)throw new Error("保存待ちの出力合計が256 MiBを超えます。結果を保存してからクリアしてください。");
   const mime={mp4:"video/mp4",mov:"video/quicktime",mkv:"video/x-matroska",webm:"video/webm",wav:"audio/wav"}[s.format];
   return{blob:new Blob([target.buffer],{type:mime}),name:entry.file.name.replace(/\.[^.]+$/,"")+"_converted."+s.format};
  }finally{videoState.conversion=null;input.dispose()}
