@@ -108,9 +108,7 @@ function makeBase64Bootstrap(globalName, source) {
 async function main() {
   fs.mkdirSync(distDir, { recursive: true });
 
-  const videoResponse = await fetch("https://cdn.jsdelivr.net/npm/mediabunny@1.52.0/dist/bundles/mediabunny.cjs");
-  if (!videoResponse.ok) throw new Error('Mediabunny bundle download failed: ' + videoResponse.status);
-  const videoBundle = await videoResponse.text();
+  const videoBundle = fs.readFileSync(path.join(path.dirname(require.resolve("mediabunny", { paths: [root] })), "mediabunny.cjs"), "utf8");
   assertJavaScript('Mediabunny bundle', videoBundle);
   const videoBootstrap = makeBase64Bootstrap('VIDEO_SOURCE_B64', videoBundle);
   const jxlRoot = findPackageRoot('@jsquash/jxl');
