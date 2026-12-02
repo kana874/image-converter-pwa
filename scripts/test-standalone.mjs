@@ -79,6 +79,40 @@ try {
     };
   });
 
+  const fixture = await page.evaluate(async () => {
+    const B = globalThis.Mediabunny;
+    if (!B || !document.getElementById('videoModePanel')) throw new Error('Video engine/UI missing');
+    if (!await B.canEncodeVideo('vp8', {width:64,height:64,bitrate:300000})) throw new Error('Chromium VP8 encoder unavailable');
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 64;
+    const ctx = canvas.getContext('2d');
+    const target = new B.BufferTarget();
+    const output = new B.Output({format:new B.WebMOutputFormat(),target});
+    const source = new B.CanvasSource(canvas,{codec:'vp8',bitrate:300000});
+    output.addVideoTrack(source);
+    await output.start();
+    for(let i=0;i<6;i++){
+      ctx.fillStyle = i%2?'blue':'red';ctx.fillRect(0,0,64,64);
+      await source.add(i/6,1/6);
+    }
+    await output.finalize();
+    return Array.from(new Uint8Array(target.buffer));
+  });
+  await page.locator('button[data-mode="video"]').click();
+  await page.selectOption('#videoFormat','webm');
+  await page.selectOption('#videoCodec','vp8');
+  await page.fill('#videoBitrate','0.3');
+  await page.locator('#videoInput').setInputFiles({name:'fixture.webm',mimeType:'video/webm',buffer:Buffer.from(fixture)});
+  await page.locator('#videoRun').click();
+  await page.waitForFunction(()=>document.getElementById('videoStatus').textContent.includes('処理終了。'),{},{timeout:60000});
+  const result = await page.locator('#videoStatus').textContent();
+  if(!result.includes('成功 1 / 失敗 0')) throw new Error('Video conversion failed: '+result+' / '+await page.locator('#videoFiles').textContent());
+  const downloadPromise = page.waitForEvent('download');
+  await page.locator('#videoFiles button').first().click();
+  const downloaded = await downloadPromise;
+  if(downloaded.suggestedFilename()!=='fixture_converted.webm') throw new Error('Unexpected video filename');
+  console.log('PASS: offline video transcode and download');
+
   if (externalRequests.length) throw new Error(`External network request detected: ${externalRequests.join(', ')}`);
   if (pageErrors.length) throw new Error(`Page errors: ${pageErrors.join(' | ')}`);
   if (smoke.encodedBytes <= 0 || smoke.width !== 2 || smoke.height !== 2) {

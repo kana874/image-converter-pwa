@@ -108,6 +108,9 @@ function makeBase64Bootstrap(globalName, source) {
 async function main() {
   fs.mkdirSync(distDir, { recursive: true });
 
+  const videoBundle = fs.readFileSync(path.join(path.dirname(require.resolve("mediabunny", { paths: [root] })), "mediabunny.cjs"), "utf8");
+  assertJavaScript('Mediabunny bundle', videoBundle);
+  const videoBootstrap = makeBase64Bootstrap('VIDEO_SOURCE_B64', videoBundle);
   const jxlRoot = findPackageRoot('@jsquash/jxl');
   const libheifRoot = findPackageRoot('libheif-js');
   const libheifBundle = fs.readFileSync(path.join(libheifRoot, 'libheif-wasm/libheif-bundle.js'), 'utf8');
@@ -167,6 +170,7 @@ async function main() {
 <!-- Standalone build: all runtime code and WASM codecs are embedded below. -->
 <script>${escapeScript(libheifBundle)}</script>
 <script>${escapeScript(jxlBundle)}</script>
+<script>${videoBootstrap}</script>
 <script>${appBootstrap}</script>
 <script>
 (() => {

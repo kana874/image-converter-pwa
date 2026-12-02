@@ -15,7 +15,7 @@ on:
 
 jobs:
   standalone:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -27,7 +27,10 @@ jobs:
           node-version: '20'
 
       - name: Install standalone build dependencies
-        run: npm install --no-save --ignore-scripts esbuild@0.25.9 @jsquash/jxl@1.3.0 libheif-js@1.19.8 playwright@1.55.0
+        run: npm install --no-save --ignore-scripts esbuild@0.25.9 @jsquash/jxl@1.3.0 libheif-js@1.19.8 playwright@1.55.0 mediabunny@1.52.0
+
+      - name: Check app structure
+        run: npm test
 
       - name: Install Chromium
         run: npx playwright install --with-deps chromium

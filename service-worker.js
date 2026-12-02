@@ -1,4 +1,4 @@
-const CACHE_NAME = "image-converter-pwa-v1.3.0";
+const CACHE_NAME = "image-converter-pwa-v1.3.0-video-preview1";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -20,7 +20,7 @@ const APP_SHELL = [
 ];
 
 self.addEventListener("install", event => {
-  event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(APP_SHELL)));
+  event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(APP_SHELL).then(() => cache.add("https://cdn.jsdelivr.net/npm/mediabunny@1.52.0/dist/bundles/mediabunny.cjs").catch(() => {}))));
   self.skipWaiting();
 });
 
