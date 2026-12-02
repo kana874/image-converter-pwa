@@ -69,3 +69,10 @@ for (const marker of ['videoConvert','videoInstall','Video','videoModePanel','VI
 if (!worker.includes('mediabunny@1.52.0')) throw new Error('Video engine cache reference is missing');
 if (!read('scripts/build-standalone.js').includes('videoBootstrap')) throw new Error('Standalone video engine embedding is missing');
 console.log('PASS: video conversion UI, cache, standalone embedding markers');
+
+for (const marker of ['videoDiskTarget','videoMemoryTarget','B.StreamTarget','getDirectory','fastStart:false']) {
+ if (!imageToolsExtension.includes(marker)) throw new Error('Video streaming marker missing: '+marker);
+}
+if (!read('css/app.css').includes('.mode-tabs{display:grid;grid-template-columns:repeat(4,')) throw new Error('Four-tab layout missing');
+if (imageToolsExtension.includes('iPhone / Galaxy / MP4 / MOV / WebM / MKV')) throw new Error('Unwanted video drop caption');
+console.log('PASS: streaming output and four-tab layout markers');
