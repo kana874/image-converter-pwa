@@ -62,3 +62,10 @@ for (const guard of ['scopeUrl.pathname', 'appIndexUrl.pathname', 'isAppShellNav
 }
 
 console.log('PASS: loader, concatenated app + JXL + split/merge extensions, manifest, and service worker structure');
+
+for (const marker of ['videoConvert','videoInstall','Video','videoModePanel','VIDEO_ENGINE_URL']) {
+  if (!imageToolsExtension.includes(marker)) throw new Error('Video support marker missing: '+marker);
+}
+if (!worker.includes('mediabunny@1.52.0')) throw new Error('Video engine cache reference is missing');
+if (!read('scripts/build-standalone.js').includes('videoBootstrap')) throw new Error('Standalone video engine embedding is missing');
+console.log('PASS: video conversion UI, cache, standalone embedding markers');
