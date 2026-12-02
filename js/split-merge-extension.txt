@@ -345,6 +345,54 @@ renderCapabilities=function(){imageToolsBaseRenderCapabilities();imageToolsSyncF
 /* Video conversion: local files only. Mediabunny 1.52.0 / WebCodecs. */
 const VIDEO_ENGINE_URL="https://cdn.jsdelivr.net/npm/mediabunny@1.52.0/dist/bundles/mediabunny.cjs";
 const videoState={files:[],running:false,cancelled:false,conversion:null,engine:null};
+const VIDEO_MEMORY_LIMIT=256*1024*1024;
+const VIDEO_DISK_THRESHOLD=128*1024*1024;
+async function videoRelease(entry){
+ const temp=entry.temp;
+ entry.blob=null;entry.temp=null;
+ if(temp)try{await temp.dir.removeEntry(temp.key)}catch(error){console.warn("動画一時ファイルの削除に失敗",error)}
+}
+async function videoDiskTarget(B,estimate){
+ if(!navigator.storage?.getDirectory)throw new Error("このブラウザでは一時ファイル保存（OPFS）を利用できません。");
+ const quota=await navigator.storage.estimate?.().catch(()=>null);
+ if(quota&&Number.isFinite(quota.quota)&&Number.isFinite(quota.usage)&&quota.quota-quota.usage<estimate*1.15)throw new Error("ブラウザの一時保存容量が不足しています。");
+ const root=await navigator.storage.getDirectory(),dir=await root.getDirectoryHandle("video-converter-tmp",{create:true});
+ const key="video-"+(globalThis.crypto?.randomUUID?.()||Date.now()+"-"+Math.random().toString(36).slice(2))+".tmp";
+ const handle=await dir.getFileHandle(key,{create:true});
+ let writer=null,closed=false;
+ try{
+  writer=await handle.createWritable({keepExistingData:false});
+  // Random-access writes are needed for ordinary MP4/MOV/WAV headers.
+  const stream=new WritableStream({
+   write:chunk=>writer.write({type:"write",position:chunk.position,data:chunk.data}),
+   close:async()=>{await writer.close();closed=true},
+   abort:async()=>{await writer.abort();closed=true}
+  });
+  return{target:new B.StreamTarget(stream,{chunked:true,chunkSize:4*1024*1024}),temp:{dir,key},handle,
+   cleanup:async()=>{if(!closed)try{await writer.abort()}catch(_){};try{await dir.removeEntry(key)}catch(_){}}
+  };
+ }catch(error){if(writer&&!closed)try{await writer.abort()}catch(_){};try{await dir.removeEntry(key)}catch(_){};throw error}
+}
+function videoMemoryTarget(B,budget){
+ // Store bounded chunks, including backward header writes, without a full-size ArrayBuffer.
+ const chunkSize=4*1024*1024,blocks=new Map();
+ let size=0;
+ const stream=new WritableStream({write:({position,data})=>{
+  if(position+data.byteLength>budget)throw new Error("メモリ出力上限を超えました。ディスク保存を利用してください。");
+  let offset=0;
+  while(offset<data.byteLength){
+   const pos=position+offset,index=Math.floor(pos/chunkSize),within=pos%chunkSize,n=Math.min(data.byteLength-offset,chunkSize-within);
+   if(!blocks.has(index))blocks.set(index,new Uint8Array(chunkSize));
+   blocks.get(index).set(data.subarray(offset,offset+n),within);offset+=n;
+  }
+  size=Math.max(size,position+data.byteLength);
+ }});
+ return{target:new B.StreamTarget(stream,{chunked:true,chunkSize}),getBlob:mime=>{
+  const parts=[];
+  for(let pos=0;pos<size;pos+=chunkSize)parts.push(blocks.get(Math.floor(pos/chunkSize)).subarray(0,Math.min(chunkSize,size-pos)));
+  const blob=new Blob(parts,{type:mime});blocks.clear();return blob;
+ }};
+}
 let videoPanel;
 function videoEl(id){return document.getElementById(id)}
 function videoStatus(message){videoEl("videoStatus").textContent=message}
@@ -376,7 +424,7 @@ function videoRender(){
   const status=document.createElement("div");status.className="file-sub";status.textContent=fmtBytes(entry.file.size)+" / "+entry.status;
   main.append(name,status);row.append(main);
   if(entry.blob){const save=document.createElement("button");save.type="button";save.textContent="保存 "+fmtBytes(entry.blob.size);save.disabled=videoState.running;save.onclick=()=>imageToolsDownload(entry.blob,entry.name);row.append(save)}
-  const remove=document.createElement("button");remove.type="button";remove.textContent="削除";remove.disabled=videoState.running;remove.onclick=()=>{videoState.files.splice(index,1);videoRender()};row.append(remove);host.append(row);
+  const remove=document.createElement("button");remove.type="button";remove.textContent="削除";remove.disabled=videoState.running;remove.onclick=async()=>{videoState.files.splice(index,1);await videoRelease(entry);videoRender()};row.append(remove);host.append(row);
  });
  videoEl("videoRun").disabled=videoState.running||!videoState.files.length;
  videoEl("videoSaveAll").disabled=videoState.running||!videoState.files.some(e=>e.blob);
@@ -396,12 +444,11 @@ function videoSettings(){
  if(!Number.isFinite(start)||start<0||(end!==undefined&&(!Number.isFinite(end)||end<=start)))throw new Error("切り出し範囲を確認してください。");
  const bitrate=Number(videoEl("videoBitrate").value);
  if(format!=="wav"&&(!Number.isFinite(bitrate)||bitrate<0.1||bitrate>200))throw new Error("映像ビットレートは0.1～200 Mbpsで指定してください。");
- return{format,codec:videoEl("videoCodec").value,size:Number(videoEl("videoSize").value),fps:Number(videoEl("videoFps").value),bitrate:Math.round(bitrate*1000000),mute:videoEl("videoMute").checked,start,end};
+ return{format,codec:videoEl("videoCodec").value,size:Number(videoEl("videoSize").value),fps:Number(videoEl("videoFps").value),bitrate:Math.round(bitrate*1000000),mute:videoEl("videoMute").checked,storage:videoEl("videoStorage").value,start,end};
 }
 async function videoConvert(B,entry,s,onProgress){
- // BufferTarget retains the output in RAM; keep an explicit conservative budget.
- const limit=256*1024*1024;
- if(entry.file.size>limit)throw new Error("入力が256 MiBを超えています。短く分割してから追加してください。");
+ // BlobSource reads the input in ranges; there is no arbitrary input-size cap.
+ let disk=null,memory=null,conversion=null,completed=false;
  const input=new B.Input({formats:[B.MP4,B.QTFF,B.MATROSKA,B.WEBM,B.MPEG_TS].filter(Boolean),source:new B.BlobSource(entry.file)});
  try{
   const track=await input.getPrimaryVideoTrack(),audioTrack=await input.getPrimaryAudioTrack();
@@ -411,9 +458,20 @@ async function videoConvert(B,entry,s,onProgress){
   if(!Number.isFinite(duration)||duration<=s.start||(s.end!==undefined&&s.end>duration+0.05))throw new Error("動画の長さを超える切り出し範囲です。");
   const seconds=(s.end??duration)-s.start;
   const estimate=seconds*(s.format==="wav"?1600000:s.bitrate+192000)/8;
-  if(estimate>limit)throw new Error("推定出力が256 MiBを超えます。ビットレートまたは切り出し時間を下げてください。");
-  const target=new B.BufferTarget();
-  const format=s.format==="webm"?new B.WebMOutputFormat():s.format==="mov"?new B.MovOutputFormat():s.format==="mkv"?new B.MkvOutputFormat():s.format==="wav"?new B.WavOutputFormat():new B.Mp4OutputFormat();
+  const used=videoState.files.reduce((sum,e)=>sum+(e.temp?0:e.blob?.size||0),0);
+  const budget=VIDEO_MEMORY_LIMIT-used;
+  const preferDisk=s.storage==="disk"||(s.storage!=="memory"&&(entry.file.size>VIDEO_DISK_THRESHOLD||estimate>VIDEO_DISK_THRESHOLD||estimate>budget));
+  if(preferDisk){
+   try{disk=await videoDiskTarget(B,estimate)}catch(error){
+    if(s.storage==="disk"||estimate>budget)throw new Error("大容量出力の一時保存に失敗しました："+error.message);
+   }
+  }
+  if(!disk){
+   if(estimate>budget||budget<=0)throw new Error("推定出力がメモリ上限を超えます。一時ファイル保存を利用するか、ビットレートを下げてください。");
+   memory=videoMemoryTarget(B,budget);
+  }
+  const target=(disk||memory).target;
+  const format=s.format==="webm"?new B.WebMOutputFormat():s.format==="mov"?new B.MovOutputFormat({fastStart:false}):s.format==="mkv"?new B.MkvOutputFormat():s.format==="wav"?new B.WavOutputFormat():new B.Mp4OutputFormat({fastStart:false});
   const output=new B.Output({format,target});
   let video={discard:true};
   if(s.format!=="wav"){
@@ -431,18 +489,23 @@ async function videoConvert(B,entry,s,onProgress){
    }
   }
   const audio=s.format==="wav"?{codec:"pcm-s16",numberOfChannels:2,sampleRate:48000}:s.mute?{discard:true}:{codec:s.format==="webm"?"opus":"aac",bitrate:160000,numberOfChannels:2};
-  const conversion=await B.Conversion.init({input,output,tracks:"primary",video,audio,tags:{},...(s.start||s.end!==undefined?{trim:{start:s.start,...(s.end===undefined?{}:{end:s.end})}}:{})});
+  conversion=await B.Conversion.init({input,output,tracks:"primary",video,audio,tags:{},...(s.start||s.end!==undefined?{trim:{start:s.start,...(s.end===undefined?{}:{end:s.end})}}:{})});
   if(!conversion.isValid||conversion.discardedTracks.some(d=>d.track===track&&s.format!=="wav"||d.track===audioTrack&&(!s.mute||s.format==="wav")))throw new Error("指定形式の映像・音声コーデックがこのブラウザで利用できません。形式を変更してください。");
   videoState.conversion=conversion;
   if(videoState.cancelled){await conversion.cancel();throw new Error("中止");}
   conversion.onProgress=onProgress;
   await conversion.execute();
-  if(!target.buffer||target.buffer.byteLength===0)throw new Error("出力を生成できませんでした。");
-  if(target.buffer.byteLength>limit)throw new Error("出力が256 MiBを超えました。");
-  if(videoState.files.reduce((sum,e)=>sum+(e.blob?.size||0),0)+target.buffer.byteLength>limit)throw new Error("保存待ちの出力合計が256 MiBを超えます。結果を保存してからクリアしてください。");
+  if(videoState.cancelled)throw new Error("中止");
   const mime={mp4:"video/mp4",mov:"video/quicktime",mkv:"video/x-matroska",webm:"video/webm",wav:"audio/wav"}[s.format];
-  return{blob:new Blob([target.buffer],{type:mime}),name:entry.file.name.replace(/\.[^.]+$/,"")+"_converted."+s.format};
- }finally{videoState.conversion=null;input.dispose()}
+  const file=disk?await disk.handle.getFile():null;
+  const blob=file?file.slice(0,file.size,mime):memory.getBlob(mime);
+  if(!blob.size)throw new Error("出力を生成できませんでした。");
+  completed=true;
+  return{blob,temp:disk?.temp||null,name:entry.file.name.replace(/\.[^.]+$/,"")+"_converted."+s.format};
+ }finally{
+  if(!completed){if(conversion)try{await conversion.cancel()}catch(_){};if(disk)await disk.cleanup()}
+  videoState.conversion=null;input.dispose()
+ }
 }
 async function videoRun(){
  if(videoState.running||runtime.running||splitState.running||mergeState.running||!videoState.files.length)return;
@@ -455,10 +518,10 @@ async function videoRun(){
   let success=0,failed=0;
   const count=videoState.files.length;
   for(let i=0;i<count&&!videoState.cancelled;i++){
-   const entry=videoState.files[i];entry.blob=null;entry.status="変換中";videoRender();
+   const entry=videoState.files[i];await videoRelease(entry);entry.status="変換中";videoRender();
    try{
     const result=await videoConvert(B,entry,settings,p=>{videoEl("videoProgress").value=(i+Math.max(0,Math.min(1,p)))/count;videoStatus((i+1)+"/"+count+" "+entry.file.name+" "+Math.round(p*100)+"%")});
-    if(videoState.cancelled){entry.status="中止";break}
+    if(videoState.cancelled){await videoRelease(result);entry.status="中止";break}
     Object.assign(entry,result,{status:"完了"});success++;
    }catch(e){entry.status=videoState.cancelled?"中止":"失敗："+(e.message||String(e));failed++}
    videoEl("videoProgress").value=(i+1)/count;videoRender();
@@ -476,7 +539,7 @@ async function videoRun(){
 function videoInstall(){
  videoPanel=document.createElement("section");videoPanel.id="videoModePanel";videoPanel.className="tool-mode-panel hidden";
  videoPanel.innerHTML='<input type="file" id="videoInput" accept="video/*,.mp4,.mov,.m4v,.mkv,.webm,.3gp,.ts,.mts,.m2ts" multiple hidden>'+
- '<div class="drop tool-drop" id="videoDrop" role="button" tabindex="0"><div><div class="plus">＋</div><strong>動画を追加</strong><span>iPhone / Galaxy / MP4 / MOV / WebM / MKV</span></div></div>'+
+ '<div class="drop tool-drop" id="videoDrop" role="button" tabindex="0"><div><div class="plus">＋</div><strong>動画を追加</strong></div></div>'+
  '<div class="tool-card"><div class="tool-card-title">動画変換設定</div><div class="tool-grid">'+
  '<div class="field"><label for="videoFormat">出力形式</label><select id="videoFormat"><option value="mp4">MP4</option><option value="mov">MOV</option><option value="webm">WebM</option><option value="mkv">MKV</option><option value="wav">音声抽出（WAV）</option></select></div>'+
  '<div class="field"><label for="videoCodec">映像コーデック</label><select id="videoCodec"></select></div>'+
@@ -485,8 +548,9 @@ function videoInstall(){
  '<div class="field"><label for="videoBitrate">映像ビットレート（Mbps）</label><input type="number" id="videoBitrate" min="0.1" max="200" step="0.1" value="8"></div>'+
  '<div class="field"><label for="videoStart">開始（秒）</label><input type="number" id="videoStart" min="0" step="0.1" value="0"></div>'+
  '<div class="field"><label for="videoEnd">終了（秒・空欄は最後まで）</label><input type="number" id="videoEnd" min="0" step="0.1"></div>'+
+ '<div class="field"><label for="videoStorage">出力保存方式</label><select id="videoStorage"><option value="auto">自動（大容量は一時ファイル）</option><option value="disk">一時ファイル（低メモリ）</option><option value="memory">メモリ（小容量）</option></select></div>'+
  '<label class="checkline"><input type="checkbox" id="videoMute"> 音声を削除</label></div>'+
- '<div class="smallnote">WebCodecsでハードウェア処理を優先します（利用可否は端末・ブラウザ依存）。動画は送信しません。入力・推定出力は各256 MiBまで、出力は4K相当まで。HDR・Log・特殊撮影モードは色・再生速度を保証しません。</div></div>'+
+ '<div class="smallnote">WebCodecsでハードウェア処理を優先します（利用可否は端末・ブラウザ依存）。動画は送信しません。大容量動画は対応ブラウザで一時ファイルへ順次書き込みます。メモリ保存時のみ出力合計256 MiBまで。出力は4K相当まで。HDR・Log・特殊撮影モードは色・再生速度を保証しません。</div></div>'+
  '<div id="videoFiles" class="tool-file-list"></div><div class="tool-actions"><button id="videoRun" type="button" class="primary">変換開始</button><button id="videoCancel" type="button" class="danger" disabled>中止</button><button id="videoSaveAll" type="button">すべて保存</button><button id="videoClear" type="button">クリア</button></div>'+
  '<progress id="videoProgress" max="1" value="0" style="width:100%"></progress><div id="videoStatus" class="smallnote" role="status">動画を追加してください。</div>';
  imageToolsUi.tabs.parentNode.insertBefore(videoPanel,els.fileInput);
@@ -504,7 +568,7 @@ function videoInstall(){
  videoEl("videoFormat").onchange=videoPreset;
  videoEl("videoRun").onclick=videoRun;
  videoEl("videoCancel").onclick=()=>{videoState.cancelled=true;videoStatus("中止処理中…");if(videoState.conversion)videoState.conversion.cancel().catch(console.error)};
- videoEl("videoClear").onclick=()=>{videoState.files=[];videoEl("videoProgress").value=0;videoRender();videoStatus("動画を追加してください。")};
+ videoEl("videoClear").onclick=async()=>{const entries=videoState.files;videoState.files=[];videoEl("videoProgress").value=0;videoRender();await Promise.all(entries.map(videoRelease));videoStatus("動画を追加してください。")};
  videoEl("videoSaveAll").onclick=()=>imageToolsDownloadMany(videoState.files.filter(e=>e.blob));
  videoPreset();videoRender();
 }
