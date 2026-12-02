@@ -99,7 +99,11 @@ try {
     return Array.from(new Uint8Array(target.buffer));
   });
   await page.locator('button[data-mode="video"]').click();
+  if(await page.locator('#videoDrop').textContent().then(t=>t.includes('iPhone / Galaxy'))) throw new Error('Unwanted video caption');
+  const tabRows=await page.locator('#imageToolTabs button').evaluateAll(buttons=>new Set(buttons.map(b=>b.getBoundingClientRect().top)).size);
+  if(tabRows!==1) throw new Error('Four tabs must be on one row');
   await page.selectOption('#videoFormat','webm');
+  await page.selectOption('#videoStorage','memory');
   await page.selectOption('#videoCodec','vp8');
   await page.fill('#videoBitrate','0.3');
   await page.locator('#videoInput').setInputFiles({name:'fixture.webm',mimeType:'video/webm',buffer:Buffer.from(fixture)});
