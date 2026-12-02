@@ -117,6 +117,41 @@ try {
   if(downloaded.suggestedFilename()!=='fixture_converted.webm') throw new Error('Unexpected video filename');
   console.log('PASS: offline video transcode and download');
 
+  // OPFS is tested on a secure localhost origin even when file:// disallows it.
+  const diskPage=await browser.newPage();
+  const diskErrors=[];
+  diskPage.on('pageerror',e=>diskErrors.push(e.message));
+  await diskPage.route('http://localhost:9876/**',route=>route.fulfill({contentType:'text/html',body:fs.readFileSync(standalone,'utf8')}));
+  await diskPage.route('https://**/*',route=>route.abort());
+  await diskPage.goto('http://localhost:9876/');
+  await diskPage.locator('button[data-mode="video"]').click();
+  await diskPage.selectOption('#videoFormat','webm');
+  await diskPage.selectOption('#videoCodec','vp8');
+  await diskPage.selectOption('#videoStorage','disk');
+  await diskPage.fill('#videoBitrate','0.3');
+  await diskPage.locator('#videoInput').setInputFiles({name:'disk-fixture.webm',mimeType:'video/webm',buffer:Buffer.from(fixture)});
+  await diskPage.locator('#videoRun').click();
+  await diskPage.waitForFunction(()=>document.getElementById('videoStatus').textContent.includes('処理終了。'),{},{timeout:60000});
+  const diskResult=await diskPage.locator('#videoStatus').textContent();
+  if(!diskResult.includes('成功 1 / 失敗 0')) throw new Error('Disk video conversion failed: '+await diskPage.locator('#videoFiles').textContent());
+  const diskCheck=await diskPage.evaluate(async()=>{
+    const root=await navigator.storage.getDirectory(),dir=await root.getDirectoryHandle('video-converter-tmp');
+    const entries=[];
+    for await(const handle of dir.values()){
+      const file=await handle.getFile();
+      const input=new Mediabunny.Input({source:new Mediabunny.BlobSource(file),formats:[Mediabunny.WEBM]});
+      try{entries.push({size:file.size,duration:await input.computeDuration(),video:!!await input.getPrimaryVideoTrack()})}finally{input.dispose()}
+    }
+    return entries;
+  });
+  if(diskCheck.length!==1||!diskCheck[0].video||diskCheck[0].size<=0||Math.abs(diskCheck[0].duration-1)>0.2)throw new Error('Disk video invalid: '+JSON.stringify(diskCheck));
+  await diskPage.locator('#videoClear').click();
+  await diskPage.waitForFunction(async()=>{const root=await navigator.storage.getDirectory(),dir=await root.getDirectoryHandle('video-converter-tmp');return (await dir.keys().next()).done});
+  if(diskErrors.length)throw new Error(diskErrors.join(' | '));
+  await diskPage.close();
+  console.log('PASS: OPFS streaming output, valid duration, and temporary-file cleanup');
+
+
   if (externalRequests.length) throw new Error(`External network request detected: ${externalRequests.join(', ')}`);
   if (pageErrors.length) throw new Error(`Page errors: ${pageErrors.join(' | ')}`);
   if (smoke.encodedBytes <= 0 || smoke.width !== 2 || smoke.height !== 2) {
