@@ -9,7 +9,7 @@ const standalone = path.join(root, 'dist', `image-converter-standalone-v${pkg.ve
 
 if (!fs.existsSync(standalone)) throw new Error(`Standalone HTML not found: ${standalone}`);
 
-const browser = await chromium.launch({ headless: true });
+const browser = await chromium.launch({ headless: true, args: ['--disable-accelerated-video-encode'] });
 try {
   const page = await browser.newPage();
   const externalRequests = [];
@@ -40,12 +40,17 @@ try {
     optionValues: [...document.querySelectorAll('#outputFormat option')].map(option => option.value),
     hasJxlCodec: !!globalThis.__JXL_STANDALONE__,
     hasHeifModule: !!globalThis.libheif,
+    hasVideoEngine: typeof globalThis.Mediabunny?.Conversion?.init === 'function',
+    hasVideoPanel: !!document.getElementById('videoModePanel'),
+    hasVideoTab: !!document.querySelector('button[data-mode="video"]'),
     status: document.getElementById('status')?.textContent || '',
     engineTitle: document.getElementById('engineTitle')?.textContent || '',
     engineSub: document.getElementById('engineSub')?.textContent || ''
   }));
   console.log('INITIAL:', JSON.stringify(initial));
 
+  if (!initial.hasVideoEngine) throw new Error('Standalone Mediabunny export missing: '+JSON.stringify(initial));
+  if (!initial.hasVideoPanel || !initial.hasVideoTab) throw new Error('Standalone video UI missing: '+JSON.stringify(initial));
   if (!initial.hasOutputFormat) throw new Error('Application DOM is missing #outputFormat.');
   if (pageErrors.length) throw new Error(`Page errors before app startup: ${pageErrors.join(' | ')}`);
   if (!initial.optionValues.includes('image/jxl')) {
@@ -79,16 +84,32 @@ try {
     };
   });
 
+  // Explicitly reproduce an environment that rejects hardware encoding.
+  // Real software encoding still runs; only the capability probe is wrapped.
+  await page.evaluate(()=>{
+    const original=VideoEncoder.isConfigSupported.bind(VideoEncoder);
+    VideoEncoder.isConfigSupported=async config=>config.hardwareAcceleration==='prefer-hardware'
+      ? {supported:false,config} : original(config);
+  });
+
   const fixture = await page.evaluate(async () => {
     const B = globalThis.Mediabunny;
-    if (!B || !document.getElementById('videoModePanel')) throw new Error('Video engine/UI missing');
-    if (!await B.canEncodeVideo('vp8', {width:64,height:64,bitrate:300000})) throw new Error('Chromium VP8 encoder unavailable');
+    if (!B || typeof B.Conversion?.init !== 'function') throw new Error('Mediabunny conversion API missing');
+    if (!document.getElementById('videoModePanel')) throw new Error('Video mode panel missing');
+    const probe={width:64,height:64,bitrate:300000};
+    const modes={};
+    for(const hardwareAcceleration of ['prefer-hardware','no-preference','prefer-software']){
+      modes[hardwareAcceleration]=await B.canEncodeVideo('vp8',{...probe,hardwareAcceleration});
+    }
+    console.info('VP8 encoder probe:',JSON.stringify(modes));
+    if(!modes['no-preference']&&!modes['prefer-software'])throw new Error('Chromium VP8 software encoder unavailable: '+JSON.stringify(modes));
+    const fixtureMode=modes['no-preference']?'no-preference':'prefer-software';
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = 64;
     const ctx = canvas.getContext('2d');
     const target = new B.BufferTarget();
     const output = new B.Output({format:new B.WebMOutputFormat(),target});
-    const source = new B.CanvasSource(canvas,{codec:'vp8',bitrate:300000});
+    const source = new B.CanvasSource(canvas,{codec:'vp8',bitrate:300000,hardwareAcceleration:fixtureMode});
     output.addVideoTrack(source);
     await output.start();
     for(let i=0;i<6;i++){
@@ -99,7 +120,11 @@ try {
     return Array.from(new Uint8Array(target.buffer));
   });
   await page.locator('button[data-mode="video"]').click();
+  if(await page.locator('#videoDrop').textContent().then(t=>t.includes('iPhone / Galaxy'))) throw new Error('Unwanted video caption');
+  const tabRows=await page.locator('#imageToolTabs button').evaluateAll(buttons=>new Set(buttons.map(b=>b.getBoundingClientRect().top)).size);
+  if(tabRows!==1) throw new Error('Four tabs must be on one row');
   await page.selectOption('#videoFormat','webm');
+  await page.selectOption('#videoStorage','memory');
   await page.selectOption('#videoCodec','vp8');
   await page.fill('#videoBitrate','0.3');
   await page.locator('#videoInput').setInputFiles({name:'fixture.webm',mimeType:'video/webm',buffer:Buffer.from(fixture)});
@@ -111,7 +136,44 @@ try {
   await page.locator('#videoFiles button').first().click();
   const downloaded = await downloadPromise;
   if(downloaded.suggestedFilename()!=='fixture_converted.webm') throw new Error('Unexpected video filename');
-  console.log('PASS: offline video transcode and download');
+  const savedStatus=await page.locator('#videoFiles').textContent();
+  if(!/自動エンコーダー|ソフトウェア優先/.test(savedStatus))throw new Error('Expected non-hardware encoder mode: '+savedStatus);
+  console.log('PASS: offline video transcode, non-hardware encoder fallback and download');
+
+  // OPFS is tested on a secure localhost origin even when file:// disallows it.
+  const diskPage=await browser.newPage();
+  const diskErrors=[];
+  diskPage.on('pageerror',e=>diskErrors.push(e.message));
+  await diskPage.route('http://localhost:9876/**',route=>route.fulfill({contentType:'text/html',body:fs.readFileSync(standalone,'utf8')}));
+  await diskPage.route('https://**/*',route=>route.abort());
+  await diskPage.goto('http://localhost:9876/');
+  await diskPage.locator('button[data-mode="video"]').click();
+  await diskPage.selectOption('#videoFormat','webm');
+  await diskPage.selectOption('#videoCodec','vp8');
+  await diskPage.selectOption('#videoStorage','disk');
+  await diskPage.fill('#videoBitrate','0.3');
+  await diskPage.locator('#videoInput').setInputFiles({name:'disk-fixture.webm',mimeType:'video/webm',buffer:Buffer.from(fixture)});
+  await diskPage.locator('#videoRun').click();
+  await diskPage.waitForFunction(()=>document.getElementById('videoStatus').textContent.includes('処理終了。'),{},{timeout:60000});
+  const diskResult=await diskPage.locator('#videoStatus').textContent();
+  if(!diskResult.includes('成功 1 / 失敗 0')) throw new Error('Disk video conversion failed: '+await diskPage.locator('#videoFiles').textContent());
+  const diskCheck=await diskPage.evaluate(async()=>{
+    const root=await navigator.storage.getDirectory(),dir=await root.getDirectoryHandle('video-converter-tmp');
+    const entries=[];
+    for await(const handle of dir.values()){
+      const file=await handle.getFile();
+      const input=new Mediabunny.Input({source:new Mediabunny.BlobSource(file),formats:[Mediabunny.WEBM]});
+      try{entries.push({size:file.size,duration:await input.computeDuration(),video:!!await input.getPrimaryVideoTrack()})}finally{input.dispose()}
+    }
+    return entries;
+  });
+  if(diskCheck.length!==1||!diskCheck[0].video||diskCheck[0].size<=0||Math.abs(diskCheck[0].duration-1)>0.2)throw new Error('Disk video invalid: '+JSON.stringify(diskCheck));
+  await diskPage.locator('#videoClear').click();
+  await diskPage.waitForFunction(async()=>{const root=await navigator.storage.getDirectory(),dir=await root.getDirectoryHandle('video-converter-tmp');return (await dir.keys().next()).done});
+  if(diskErrors.length)throw new Error(diskErrors.join(' | '));
+  await diskPage.close();
+  console.log('PASS: OPFS streaming output, valid duration, and temporary-file cleanup');
+
 
   if (externalRequests.length) throw new Error(`External network request detected: ${externalRequests.join(', ')}`);
   if (pageErrors.length) throw new Error(`Page errors: ${pageErrors.join(' | ')}`);

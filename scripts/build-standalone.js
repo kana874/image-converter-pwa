@@ -110,7 +110,11 @@ async function main() {
 
   const videoBundle = fs.readFileSync(path.join(path.dirname(require.resolve("mediabunny", { paths: [root] })), "mediabunny.cjs"), "utf8");
   assertJavaScript('Mediabunny bundle', videoBundle);
-  const videoBootstrap = makeBase64Bootstrap('VIDEO_SOURCE_B64', videoBundle);
+  // The vendor IIFE declares var Mediabunny. Strict indirect eval does not
+  // publish that binding on globalThis; export it explicitly in the same scope.
+  const videoSource = videoBundle + '\n;globalThis.Mediabunny = Mediabunny;\n';
+  assertJavaScript('Mediabunny browser export', videoSource);
+  const videoBootstrap = makeBase64Bootstrap('VIDEO_SOURCE_B64', videoSource);
   const jxlRoot = findPackageRoot('@jsquash/jxl');
   const libheifRoot = findPackageRoot('libheif-js');
   const libheifBundle = fs.readFileSync(path.join(libheifRoot, 'libheif-wasm/libheif-bundle.js'), 'utf8');
