@@ -175,6 +175,46 @@ try {
   console.log('PASS: OPFS streaming output, valid duration, and temporary-file cleanup');
 
 
+  // Synthetic 64x64, 1 second, VP9 profile 2 / 10-bit BT.2020 PQ fixture.
+  // Generated with FFmpeg libvpx-vp9 and verified by ffprobe; no user footage.
+  const hdrFixture=Buffer.from('GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAKNEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEvTbuMU6uEHFO7a1OsggJ37AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjEuNy4xMDNXQYxMYXZmNjEuNy4xMDNEiYhAj0AAAAAAABZUrmvUrgEAAAAAAABL14EBc8WIg5tZsnUjwgacgQAitZyDdW5kiIEAhoVWX1ZQOYOBASPjg4QJ7yGq4JywgUC6gUCagQJVsJBVuoEQVbGBCVW7gQlVuYEBElTDZ0B/c3OfY8CAZ8iZRaOHRU5DT0RFUkSHjExhdmY2MS43LjEwM3Nz2mPAi2PFiIObWbJ1I8IGZ8ilRaOHRU5DT0RFUkSHmExhdmM2MS4xOS4xMDEgbGlidnB4LXZwOWfIoUWjiERVUkFUSU9ORIeTMDA6MDA6MDEuMDAwMDAwMDAwAB9DtnVAveeBAKPPgQAAgJJJg0JQAfgB+wQcEg4MLAAAGGAAACRz//8/8bsCNG3/5Q4T39BVT0uLYaWyCWCGH//2jX/MOAU//tPQy/4NuXiIdcE72F9lPAAAAKOTgQCnAJYAQJKcEFAAAAMgAABUcKOTgQFNAJYAQJKcEE7gAAMgAABUcKOTgQH0AJYAQJKcEFAAAAMgAABUcKOTgQKbAJYAQJKcEE1AAAMgAABUcKOTgQNBAJYAQJKcEFAAAAMgAABUcBxTu2uRu4+zgQC3iveBAfGCAbTwgQM=','base64');
+  const hdrProbe=await page.evaluate(async bytes=>{
+   const B=globalThis.Mediabunny;
+   const input=new B.Input({formats:[B.WEBM],source:new B.BlobSource(new Blob([new Uint8Array(bytes)]))});
+   try{const track=await input.getPrimaryVideoTrack();const cfg=await track.getDecoderConfig();return{transfer:cfg?.colorSpace?.transfer,decodable:await track.canDecode()}}finally{input.dispose()}
+  },Array.from(hdrFixture));
+  if(!['pq','smpte2084'].includes(hdrProbe.transfer))throw new Error('HDR fixture metadata missing: '+JSON.stringify(hdrProbe));
+  if(!hdrProbe.decodable)throw new Error('CI browser cannot decode VP9 10-bit HDR fixture');
+  await page.locator('#videoClear').click();
+  await page.locator('#videoInput').setInputFiles({name:'hdr-pq.webm',mimeType:'video/webm',buffer:hdrFixture});
+  await page.locator('#videoRun').click();
+  await page.waitForFunction(()=>document.getElementById('videoStatus').textContent.includes('処理終了。'),{},{timeout:60000});
+  if(!(await page.locator('#videoStatus').textContent()).includes('成功 1 / 失敗 0'))throw new Error('HDR conversion failed: '+await page.locator('#videoFiles').textContent());
+  if(!(await page.locator('#videoFiles').textContent()).includes('HDR→SDR'))throw new Error('HDR conversion branch did not run');
+  const hdrDownloadPromise=page.waitForEvent('download');
+  await page.locator('#videoFiles button').first().click();
+  const hdrDownload=await hdrDownloadPromise;
+  const hdrBytes=fs.readFileSync(await hdrDownload.path());
+  const hdrResult=await page.evaluate(async bytes=>{
+   const B=globalThis.Mediabunny;
+   const input=new B.Input({formats:[B.WEBM],source:new B.BlobSource(new Blob([new Uint8Array(bytes)]))});
+   try{
+    const track=await input.getPrimaryVideoTrack(),cfg=await track.getDecoderConfig();
+    const sink=new B.VideoSampleSink(track),sample=await sink.getSample(0);
+    if(!sample)throw new Error('No decoded SDR frame');
+    try{
+     const canvas=document.createElement('canvas');canvas.width=canvas.height=64;
+     const ctx=canvas.getContext('2d');sample.draw(ctx,0,0,64,64);
+     const pixels=ctx.getImageData(0,0,64,64).data;
+     let min=255,max=0;
+     for(let i=0;i<pixels.length;i+=4){min=Math.min(min,pixels[i]);max=Math.max(max,pixels[i])}
+     return{transfer:cfg?.colorSpace?.transfer,duration:await input.computeDuration(),min,max};
+    }finally{sample.close()}
+   }finally{input.dispose()}
+  },Array.from(hdrBytes));
+  if(['pq','hlg','smpte2084','arib-std-b67'].includes(hdrResult.transfer)||Math.abs(hdrResult.duration-1)>0.2||hdrResult.max-hdrResult.min<20)throw new Error('Invalid SDR output: '+JSON.stringify(hdrResult));
+  console.log('PASS: 10-bit PQ HDR to SDR conversion, duration, non-flat decoded frame',JSON.stringify(hdrResult));
+
   if (externalRequests.length) throw new Error(`External network request detected: ${externalRequests.join(', ')}`);
   if (pageErrors.length) throw new Error(`Page errors: ${pageErrors.join(' | ')}`);
   if (smoke.encodedBytes <= 0 || smoke.width !== 2 || smoke.height !== 2) {
