@@ -495,9 +495,26 @@ async function videoConvert(B,entry,s,onProgress){
  }
  throw lastError;
 }
+function videoIsHdr(transfer){
+ return ["pq","hlg","smpte2084","arib-std-b67"].includes(String(transfer||"").toLowerCase());
+}
+function videoSdrProcessor(B,width,height){
+ // The browser converts the decoded HDR frame to the SDR canvas color space.
+ // Use an 8-bit sRGB surface, never merely relabel HDR pixels as SDR.
+ const canvas=document.createElement("canvas");
+ canvas.width=width;canvas.height=height;
+ const ctx=canvas.getContext("2d",{alpha:false,colorSpace:"srgb"});
+ if(!ctx)throw new Error("HDR→SDR用のCanvasを初期化できません。");
+ return {process:sample=>{
+  ctx.clearRect(0,0,width,height);
+  sample.draw(ctx,0,0,width,height);
+  // Snapshot the canvas and preserve sample timing; rotation is baked in.
+  return new B.VideoSample(canvas,{timestamp:sample.timestamp,duration:sample.duration});
+ },release:()=>{canvas.width=canvas.height=1}};
+}
 async function videoConvertAttempt(B,entry,s,onProgress,encoderMode){
  // BlobSource reads the input in ranges; there is no arbitrary input-size cap.
- let disk=null,memory=null,conversion=null,completed=false;
+ let disk=null,memory=null,conversion=null,completed=false,sdr=null,hdr=false;
  const input=new B.Input({formats:[B.MP4,B.QTFF,B.MATROSKA,B.WEBM,B.MPEG_TS].filter(Boolean),source:new B.BlobSource(entry.file)});
  try{
   const track=await input.getPrimaryVideoTrack(),audioTrack=await input.getPrimaryAudioTrack();
@@ -534,7 +551,12 @@ async function videoConvertAttempt(B,entry,s,onProgress,encoderMode){
    if(s.fps)video.frameRate=s.fps;
    if(typeof track.getDecoderConfig==="function"){
     const config=await track.getDecoderConfig(),transfer=config?.colorSpace?.transfer;
-    if(transfer==="pq"||transfer==="hlg"||transfer==="smpte2084"||transfer==="arib-std-b67")throw new Error("HDR動画の正確なSDR変換は未対応です。HDRを無効にした動画を使用してください。");
+    if(videoIsHdr(transfer)){
+     hdr=true;
+     sdr=videoSdrProcessor(B,w,h);
+     Object.assign(video,{allowRotationMetadata:false,processedWidth:w,processedHeight:h,process:sdr.process});
+     console.info("HDR to SDR: browser sRGB canvas",transfer,w,h);
+    }
    }
   }
   const audio=s.format==="wav"?{codec:"pcm-s16",numberOfChannels:2,sampleRate:48000}:s.mute?{discard:true}:{codec:s.format==="webm"?"opus":"aac",bitrate:160000,numberOfChannels:2};
@@ -549,10 +571,20 @@ async function videoConvertAttempt(B,entry,s,onProgress,encoderMode){
   const file=disk?await disk.handle.getFile():null;
   const blob=file?file.slice(0,file.size,mime):memory.getBlob(mime);
   if(!blob.size)throw new Error("出力を生成できませんでした。");
+  if(hdr){
+   const check=new B.Input({formats:[B.MP4,B.QTFF,B.MATROSKA,B.WEBM].filter(Boolean),source:new B.BlobSource(blob)});
+   try{
+    const resultTrack=await check.getPrimaryVideoTrack();
+    if(!resultTrack)throw new Error("SDR出力の映像を確認できません。");
+    const resultConfig=await resultTrack.getDecoderConfig();
+    if(videoIsHdr(resultConfig?.colorSpace?.transfer))throw new Error("SDR出力にHDR色空間が残っているため保存を中止しました。");
+   }finally{check.dispose()}
+  }
   completed=true;
-  return{blob,temp:disk?.temp||null,name:entry.file.name.replace(/\.[^.]+$/,"")+"_converted."+s.format};
+  return{blob,temp:disk?.temp||null,hdrToSdr:hdr,name:entry.file.name.replace(/\.[^.]+$/,"")+"_converted."+s.format};
  }finally{
   if(!completed){if(conversion&&conversion.state!=="canceled"&&conversion.state!=="done")try{await conversion.cancel()}catch(_){};if(disk)await disk.cleanup()}
+  if(sdr)sdr.release();
   videoState.conversion=null;input.dispose()
  }
 }
@@ -571,7 +603,7 @@ async function videoRun(){
    try{
     const result=await videoConvert(B,entry,settings,p=>{videoEl("videoProgress").value=(i+Math.max(0,Math.min(1,p)))/count;videoStatus((i+1)+"/"+count+" "+entry.file.name+" "+Math.round(p*100)+"%")});
     if(videoState.cancelled){await videoRelease(result);entry.status="中止";break}
-    Object.assign(entry,result,{status:"完了"+(result.encoderMode==="prefer-software"?"（ソフトウェア優先）":result.encoderMode==="no-preference"?"（自動エンコーダー）":"")});success++;
+    Object.assign(entry,result,{status:"完了"+(result.hdrToSdr?"（HDR→SDR・ブラウザ色変換）":"")+(result.encoderMode==="prefer-software"?"（ソフトウェア優先）":result.encoderMode==="no-preference"?"（自動エンコーダー）":"")});success++;
    }catch(e){entry.status=videoState.cancelled?"中止":"失敗："+(e.message||String(e));failed++}
    videoEl("videoProgress").value=(i+1)/count;videoRender();
   }
@@ -599,7 +631,7 @@ function videoInstall(){
  '<div class="field"><label for="videoEnd">終了（秒・空欄は最後まで）</label><input type="number" id="videoEnd" min="0" step="0.1"></div>'+
  '<div class="field"><label for="videoStorage">出力保存方式</label><select id="videoStorage"><option value="auto">自動（大容量は一時ファイル）</option><option value="disk">一時ファイル（低メモリ）</option><option value="memory">メモリ（小容量）</option></select></div>'+
  '<label class="checkline"><input type="checkbox" id="videoMute"> 音声を削除</label></div>'+
- '<div class="smallnote">WebCodecsでハードウェア処理を優先し、非対応時は自動またはソフトウェア処理に切り替えます（対応状況は端末・ブラウザ依存）。動画は送信しません。大容量動画は対応ブラウザで一時ファイルへ順次書き込みます。メモリ保存時のみ出力合計256 MiBまで。出力は4K相当まで。HDR・Log・特殊撮影モードは色・再生速度を保証しません。</div></div>'+
+ '<div class="smallnote">WebCodecsでハードウェア処理を優先し、非対応時は自動またはソフトウェア処理に切り替えます（対応状況は端末・ブラウザ依存）。動画は送信しません。大容量動画は対応ブラウザで一時ファイルへ順次書き込みます。メモリ保存時のみ出力合計256 MiBまで。出力は4K相当まで。HDR（PQ / HLG）はブラウザの色変換でSDRに変換します。色・輝度の完全な再現、HDR10+ / Dolby Visionの動的メタデータ、Log・特殊撮影モードの保持は保証しません。</div></div>'+
  '<div id="videoFiles" class="tool-file-list"></div><div class="tool-actions"><button id="videoRun" type="button" class="primary">変換開始</button><button id="videoCancel" type="button" class="danger" disabled>中止</button><button id="videoSaveAll" type="button">すべて保存</button><button id="videoClear" type="button">クリア</button></div>'+
  '<progress id="videoProgress" max="1" value="0" style="width:100%"></progress><div id="videoStatus" class="smallnote" role="status">動画を追加してください。</div>';
  imageToolsUi.tabs.parentNode.insertBefore(videoPanel,els.fileInput);
