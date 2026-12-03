@@ -9,7 +9,7 @@ const standalone = path.join(root, 'dist', `image-converter-standalone-v${pkg.ve
 
 if (!fs.existsSync(standalone)) throw new Error(`Standalone HTML not found: ${standalone}`);
 
-const browser = await chromium.launch({ headless: true });
+const browser = await chromium.launch({ headless: true, args: ['--disable-accelerated-video-encode'] });
 try {
   const page = await browser.newPage();
   const externalRequests = [];
@@ -88,13 +88,20 @@ try {
     const B = globalThis.Mediabunny;
     if (!B || typeof B.Conversion?.init !== 'function') throw new Error('Mediabunny conversion API missing');
     if (!document.getElementById('videoModePanel')) throw new Error('Video mode panel missing');
-    if (!await B.canEncodeVideo('vp8', {width:64,height:64,bitrate:300000})) throw new Error('Chromium VP8 encoder unavailable');
+    const probe={width:64,height:64,bitrate:300000};
+    const modes={};
+    for(const hardwareAcceleration of ['prefer-hardware','no-preference','prefer-software']){
+      modes[hardwareAcceleration]=await B.canEncodeVideo('vp8',{...probe,hardwareAcceleration});
+    }
+    console.info('VP8 encoder probe:',JSON.stringify(modes));
+    if(!modes['no-preference']&&!modes['prefer-software'])throw new Error('Chromium VP8 software encoder unavailable: '+JSON.stringify(modes));
+    const fixtureMode=modes['no-preference']?'no-preference':'prefer-software';
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = 64;
     const ctx = canvas.getContext('2d');
     const target = new B.BufferTarget();
     const output = new B.Output({format:new B.WebMOutputFormat(),target});
-    const source = new B.CanvasSource(canvas,{codec:'vp8',bitrate:300000});
+    const source = new B.CanvasSource(canvas,{codec:'vp8',bitrate:300000,hardwareAcceleration:fixtureMode});
     output.addVideoTrack(source);
     await output.start();
     for(let i=0;i<6;i++){
@@ -103,6 +110,14 @@ try {
     }
     await output.finalize();
     return Array.from(new Uint8Array(target.buffer));
+  });
+  // Explicitly reproduce an environment that rejects hardware encoding.
+  // Real software encoding still runs; only the capability probe is wrapped.
+  await page.evaluate(()=>{
+    const B=globalThis.Mediabunny;
+    const original=VideoEncoder.isConfigSupported.bind(VideoEncoder);
+    VideoEncoder.isConfigSupported=async config=>config.hardwareAcceleration==='prefer-hardware'
+      ? {supported:false,config} : original(config);
   });
   await page.locator('button[data-mode="video"]').click();
   if(await page.locator('#videoDrop').textContent().then(t=>t.includes('iPhone / Galaxy'))) throw new Error('Unwanted video caption');
@@ -121,7 +136,9 @@ try {
   await page.locator('#videoFiles button').first().click();
   const downloaded = await downloadPromise;
   if(downloaded.suggestedFilename()!=='fixture_converted.webm') throw new Error('Unexpected video filename');
-  console.log('PASS: offline video transcode and download');
+  const savedStatus=await page.locator('#videoFiles').textContent();
+  if(!/自動エンコーダー|ソフトウェア優先/.test(savedStatus))throw new Error('Expected non-hardware encoder mode: '+savedStatus);
+  console.log('PASS: offline video transcode, non-hardware encoder fallback and download');
 
   // OPFS is tested on a secure localhost origin even when file:// disallows it.
   const diskPage=await browser.newPage();
