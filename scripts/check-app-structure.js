@@ -81,3 +81,8 @@ for (const marker of ['videoEncoderModes','videoConvertAttempt','videoEncoderRet
  if (!imageToolsExtension.includes(marker)) throw new Error('Video encoder fallback marker missing: '+marker);
 }
 console.log('PASS: video encoder fallback structure');
+
+for (const marker of ['videoIsHdr','videoSdrProcessor','colorSpace:"srgb"','processedWidth:w','hdrToSdr:hdr']) {
+ if (!imageToolsExtension.includes(marker)) throw new Error('HDR conversion marker missing: '+marker);
+}
+console.log('PASS: HDR to SDR conversion structure');
