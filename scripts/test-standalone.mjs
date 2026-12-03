@@ -84,6 +84,14 @@ try {
     };
   });
 
+  // Explicitly reproduce an environment that rejects hardware encoding.
+  // Real software encoding still runs; only the capability probe is wrapped.
+  await page.evaluate(()=>{
+    const original=VideoEncoder.isConfigSupported.bind(VideoEncoder);
+    VideoEncoder.isConfigSupported=async config=>config.hardwareAcceleration==='prefer-hardware'
+      ? {supported:false,config} : original(config);
+  });
+
   const fixture = await page.evaluate(async () => {
     const B = globalThis.Mediabunny;
     if (!B || typeof B.Conversion?.init !== 'function') throw new Error('Mediabunny conversion API missing');
@@ -110,14 +118,6 @@ try {
     }
     await output.finalize();
     return Array.from(new Uint8Array(target.buffer));
-  });
-  // Explicitly reproduce an environment that rejects hardware encoding.
-  // Real software encoding still runs; only the capability probe is wrapped.
-  await page.evaluate(()=>{
-    const B=globalThis.Mediabunny;
-    const original=VideoEncoder.isConfigSupported.bind(VideoEncoder);
-    VideoEncoder.isConfigSupported=async config=>config.hardwareAcceleration==='prefer-hardware'
-      ? {supported:false,config} : original(config);
   });
   await page.locator('button[data-mode="video"]').click();
   if(await page.locator('#videoDrop').textContent().then(t=>t.includes('iPhone / Galaxy'))) throw new Error('Unwanted video caption');
