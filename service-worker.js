@@ -1,4 +1,4 @@
-const CACHE_NAME = "image-converter-pwa-v1.3.0-video-stream2";
+const CACHE_NAME = "image-converter-pwa-v1.3.0-video-stream3";
 const APP_SHELL = [
   "./",
   "./index.html",
