@@ -446,7 +446,56 @@ function videoSettings(){
  if(format!=="wav"&&(!Number.isFinite(bitrate)||bitrate<0.1||bitrate>200))throw new Error("映像ビットレートは0.1～200 Mbpsで指定してください。");
  return{format,codec:videoEl("videoCodec").value,size:Number(videoEl("videoSize").value),fps:Number(videoEl("videoFps").value),bitrate:Math.round(bitrate*1000000),mute:videoEl("videoMute").checked,storage:videoEl("videoStorage").value,start,end};
 }
+// Select a supported encoder configuration without changing the requested codec.
+async function videoEncoderModes(B,codec,width,height,bitrate){
+ const modes=[];
+ for(const hardwareAcceleration of ["prefer-hardware","no-preference","prefer-software"]){
+  try{
+   if(await B.canEncodeVideo(codec,{width,height,bitrate,hardwareAcceleration}))modes.push(hardwareAcceleration);
+  }catch(error){console.warn("Video encoder probe failed:",hardwareAcceleration,error)}
+ }
+ return modes;
+}
+function videoEncoderRetryable(error){
+ // Only encoder capability/initialization failures may be retried. Do not retry
+ // cancellation, storage, audio, decoder or other unrelated errors.
+ const message=String(error?.message||error);
+ return /specific encoder configuration.*not supported|video encoder.*(?:not supported|unsupported|initializ|configur)|(?:initializ|configur).*video encoder/i.test(message);
+}
 async function videoConvert(B,entry,s,onProgress){
+ if(s.format==="wav")return videoConvertAttempt(B,entry,s,onProgress,"no-preference");
+ // Probe output dimensions before allocating a target. A fresh input/output is
+ // created on each attempt so partial files cannot contaminate the retry.
+ const input=new B.Input({formats:[B.MP4,B.QTFF,B.MATROSKA,B.WEBM,B.MPEG_TS].filter(Boolean),source:new B.BlobSource(entry.file)});
+ let modes;
+ try{
+  const track=await input.getPrimaryVideoTrack();
+  if(!track)throw new Error("映像トラックが見つかりません。");
+  const width=await track.getDisplayWidth(),height=await track.getDisplayHeight();
+  if(!width||!height)throw new Error("映像サイズを取得できません。");
+  const scale=Math.min(1,s.size?s.size/Math.max(width,height):1);
+  const w=Math.max(2,Math.floor(width*scale/2)*2),h=Math.max(2,Math.floor(height*scale/2)*2);
+  if(w*h>3840*2160)throw new Error("4Kを超える出力は安全のため制限しています。解像度を下げてください。");
+  modes=await videoEncoderModes(B,s.codec,w,h,s.bitrate);
+ }finally{input.dispose()}
+ if(!modes.length)throw new Error("指定された映像コーデック・解像度・ビットレートに対応するエンコーダーがありません。設定を変更してください。");
+ let lastError;
+ for(const mode of modes){
+  if(videoState.cancelled)throw new Error("中止");
+  try{
+   console.info("Video encoder mode:",mode);
+   onProgress(0);
+   const result=await videoConvertAttempt(B,entry,s,onProgress,mode);
+   return {...result,encoderMode:mode};
+  }catch(error){
+   lastError=error;
+   if(videoState.cancelled||!videoEncoderRetryable(error)||mode===modes[modes.length-1])throw error;
+   console.warn("Video encoder rejected; retrying with a fresh output:",mode,error);
+  }
+ }
+ throw lastError;
+}
+async function videoConvertAttempt(B,entry,s,onProgress,encoderMode){
  // BlobSource reads the input in ranges; there is no arbitrary input-size cap.
  let disk=null,memory=null,conversion=null,completed=false;
  const input=new B.Input({formats:[B.MP4,B.QTFF,B.MATROSKA,B.WEBM,B.MPEG_TS].filter(Boolean),source:new B.BlobSource(entry.file)});
@@ -475,7 +524,7 @@ async function videoConvert(B,entry,s,onProgress){
   const output=new B.Output({format,target});
   let video={discard:true};
   if(s.format!=="wav"){
-   video={codec:s.codec,bitrate:s.bitrate,forceTranscode:true,hardwareAcceleration:"prefer-hardware"};
+   video={codec:s.codec,bitrate:s.bitrate,forceTranscode:true,hardwareAcceleration:encoderMode};
    const width=await track.getDisplayWidth(),height=await track.getDisplayHeight();
    if(!width||!height)throw new Error("映像サイズを取得できません。");
    const scale=Math.min(1,s.size?s.size/Math.max(width,height):1);
@@ -503,7 +552,7 @@ async function videoConvert(B,entry,s,onProgress){
   completed=true;
   return{blob,temp:disk?.temp||null,name:entry.file.name.replace(/\.[^.]+$/,"")+"_converted."+s.format};
  }finally{
-  if(!completed){if(conversion)try{await conversion.cancel()}catch(_){};if(disk)await disk.cleanup()}
+  if(!completed){if(conversion&&conversion.state!=="canceled"&&conversion.state!=="done")try{await conversion.cancel()}catch(_){};if(disk)await disk.cleanup()}
   videoState.conversion=null;input.dispose()
  }
 }
@@ -522,7 +571,7 @@ async function videoRun(){
    try{
     const result=await videoConvert(B,entry,settings,p=>{videoEl("videoProgress").value=(i+Math.max(0,Math.min(1,p)))/count;videoStatus((i+1)+"/"+count+" "+entry.file.name+" "+Math.round(p*100)+"%")});
     if(videoState.cancelled){await videoRelease(result);entry.status="中止";break}
-    Object.assign(entry,result,{status:"完了"});success++;
+    Object.assign(entry,result,{status:"完了"+(result.encoderMode==="prefer-software"?"（ソフトウェア優先）":result.encoderMode==="no-preference"?"（自動エンコーダー）":"")});success++;
    }catch(e){entry.status=videoState.cancelled?"中止":"失敗："+(e.message||String(e));failed++}
    videoEl("videoProgress").value=(i+1)/count;videoRender();
   }
@@ -550,7 +599,7 @@ function videoInstall(){
  '<div class="field"><label for="videoEnd">終了（秒・空欄は最後まで）</label><input type="number" id="videoEnd" min="0" step="0.1"></div>'+
  '<div class="field"><label for="videoStorage">出力保存方式</label><select id="videoStorage"><option value="auto">自動（大容量は一時ファイル）</option><option value="disk">一時ファイル（低メモリ）</option><option value="memory">メモリ（小容量）</option></select></div>'+
  '<label class="checkline"><input type="checkbox" id="videoMute"> 音声を削除</label></div>'+
- '<div class="smallnote">WebCodecsでハードウェア処理を優先します（利用可否は端末・ブラウザ依存）。動画は送信しません。大容量動画は対応ブラウザで一時ファイルへ順次書き込みます。メモリ保存時のみ出力合計256 MiBまで。出力は4K相当まで。HDR・Log・特殊撮影モードは色・再生速度を保証しません。</div></div>'+
+ '<div class="smallnote">WebCodecsでハードウェア処理を優先し、非対応時は自動またはソフトウェア処理に切り替えます（対応状況は端末・ブラウザ依存）。動画は送信しません。大容量動画は対応ブラウザで一時ファイルへ順次書き込みます。メモリ保存時のみ出力合計256 MiBまで。出力は4K相当まで。HDR・Log・特殊撮影モードは色・再生速度を保証しません。</div></div>'+
  '<div id="videoFiles" class="tool-file-list"></div><div class="tool-actions"><button id="videoRun" type="button" class="primary">変換開始</button><button id="videoCancel" type="button" class="danger" disabled>中止</button><button id="videoSaveAll" type="button">すべて保存</button><button id="videoClear" type="button">クリア</button></div>'+
  '<progress id="videoProgress" max="1" value="0" style="width:100%"></progress><div id="videoStatus" class="smallnote" role="status">動画を追加してください。</div>';
  imageToolsUi.tabs.parentNode.insertBefore(videoPanel,els.fileInput);
