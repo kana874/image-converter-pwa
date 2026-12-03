@@ -76,3 +76,8 @@ for (const marker of ['videoDiskTarget','videoMemoryTarget','B.StreamTarget','ge
 if (!read('css/app.css').includes('.mode-tabs{display:grid;grid-template-columns:repeat(4,')) throw new Error('Four-tab layout missing');
 if (imageToolsExtension.includes('iPhone / Galaxy / MP4 / MOV / WebM / MKV')) throw new Error('Unwanted video drop caption');
 console.log('PASS: streaming output and four-tab layout markers');
+
+for (const marker of ['videoEncoderModes','videoConvertAttempt','videoEncoderRetryable','prefer-software','no-preference','hardwareAcceleration:encoderMode']) {
+ if (!imageToolsExtension.includes(marker)) throw new Error('Video encoder fallback marker missing: '+marker);
+}
+console.log('PASS: video encoder fallback structure');
